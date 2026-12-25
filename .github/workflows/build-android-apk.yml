@@ -1,0 +1,209 @@
+name: Build Android APK & Publish Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag name (e.g. v1.0.0)'
+        required: false
+        default: 'v1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Determine release tag & APK filename
+        id: meta
+        run: |
+          if [[ "${{ github.ref_type }}" == "tag" ]]; then
+            TAG="${{ github.ref_name }}"
+          elif [[ -n "${{ github.event.inputs.release_tag }}" ]]; then
+            TAG="${{ github.event.inputs.release_tag }}"
+          else
+            TAG="v1.0.0"
+          fi
+          SAFE_TAG=$(echo "$TAG" | tr -cd 'A-Za-z0-9._-')
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "apk_name=LOL-RUSH-${SAFE_TAG}.apk" >> "$GITHUB_OUTPUT"
+
+      - name: Install web dependencies
+        run: npm install
+
+      - name: Type-check and build web bundle
+        run: |
+          npm run lint
+          npm run build
+
+      - name: Install Capacitor packages (if missing)
+        run: |
+          node -e "
+            const pkg = require('./package.json');
+            const deps = { ...(pkg.dependencies || {}), ...(pkg.devDependencies || {}) };
+            const needed = ['@capacitor/core', '@capacitor/cli', '@capacitor/android'].filter(d => !deps[d]);
+            process.stdout.write(needed.join(' '));
+          " > /tmp/cap_needed.txt
+          CAP_NEEDED=$(cat /tmp/cap_needed.txt)
+          if [ -n "$CAP_NEEDED" ]; then
+            npm install --no-save @capacitor/core@^7 @capacitor/cli@^7 @capacitor/android@^7
+          fi
+
+      - name: Prepare Capacitor Android project with custom LOL RUSH! overlay
+        run: |
+          if [ ! -f "android/gradlew" ]; then
+            echo "Backing up custom android/app/src/main overlay..."
+            mkdir -p /tmp/lolrush_android_main
+            if [ -d "android/app/src/main" ]; then
+              cp -a android/app/src/main/. /tmp/lolrush_android_main/
+            fi
+
+            rm -rf android
+            npx cap add android
+
+            echo "Removing conflicting default Capacitor launcher icons..."
+            rm -f android/app/src/main/res/mipmap-*/*.webp
+            rm -f android/app/src/main/res/mipmap-*/*.png
+            rm -f android/app/src/main/res/mipmap-anydpi-v26/*.xml
+            rm -f android/app/src/main/res/drawable/ic_launcher_*.xml
+            rm -f android/app/src/main/res/drawable-v24/ic_launcher_*.xml
+
+            echo "Restoring LOL RUSH! custom AndroidManifest, MainActivity, LolRushLanPlugin.kt, styles & official icons..."
+            cp -a /tmp/lolrush_android_main/. android/app/src/main/
+            rm -rf /tmp/lolrush_android_main
+          fi
+
+          npx cap sync android
+
+      - name: Ensure Kotlin support is configured for LolRushLanPlugin.kt
+        run: |
+          node - <<'EOF'
+          const fs = require('fs');
+
+          const kotlinVersion = '2.0.21';
+          const rootGradlePath = 'android/build.gradle';
+          const appGradlePath = 'android/app/build.gradle';
+          const capGradlePath = 'android/app/capacitor.build.gradle';
+
+          // Match JVM target to Capacitor's generated compileOptions (defaults to 21)
+          let jvmTarget = '21';
+          if (fs.existsSync(capGradlePath)) {
+            const capContent = fs.readFileSync(capGradlePath, 'utf8');
+            const m = capContent.match(/VERSION_(\d+)/);
+            if (m) jvmTarget = m[1];
+          }
+          console.log('Detected Android JVM target:', jvmTarget);
+
+          if (fs.existsSync(rootGradlePath)) {
+            let rootGradle = fs.readFileSync(rootGradlePath, 'utf8');
+            if (!rootGradle.includes('kotlin-gradle-plugin') && !rootGradle.includes('org.jetbrains.kotlin.android')) {
+              const cpRegex = /(dependencies\s*\{[\s\S]*?classpath\s+['"]com\.android\.tools\.build:gradle:[^'"]+['"])/;
+              if (cpRegex.test(rootGradle)) {
+                rootGradle = rootGradle.replace(
+                  cpRegex,
+                  `$1\n        classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:${kotlinVersion}"`
+                );
+                fs.writeFileSync(rootGradlePath, rootGradle, 'utf8');
+                console.log('Added kotlin-gradle-plugin classpath to android/build.gradle');
+              }
+            }
+          }
+
+          if (fs.existsSync(appGradlePath)) {
+            let appGradle = fs.readFileSync(appGradlePath, 'utf8');
+            if (!appGradle.includes("kotlin-android") && !appGradle.includes("org.jetbrains.kotlin.android")) {
+              appGradle = appGradle.replace(
+                /(apply\s+plugin:\s+['"]com\.android\.application['"])/,
+                `$1\napply plugin: 'kotlin-android'`
+              );
+            }
+            if (!appGradle.includes('kotlinOptions')) {
+              appGradle = appGradle.replace(
+                /(android\s*\{)/,
+                `$1\n    kotlinOptions {\n        jvmTarget = '${jvmTarget}'\n    }`
+              );
+            }
+            if (!appGradle.includes('kotlin-stdlib')) {
+              appGradle = appGradle.replace(
+                /(dependencies\s*\{)/,
+                `$1\n    implementation "org.jetbrains.kotlin:kotlin-stdlib:${kotlinVersion}"`
+              );
+            }
+            fs.writeFileSync(appGradlePath, appGradle, 'utf8');
+            console.log('Updated android/app/build.gradle with Kotlin support');
+          }
+          EOF
+
+      - name: Build Debug APK with Gradle
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon --stacktrace
+
+      - name: Prepare APK artifact
+        run: |
+          APK_SRC="android/app/build/outputs/apk/debug/app-debug.apk"
+          if [ ! -f "$APK_SRC" ]; then
+            echo "ERROR: APK not found at $APK_SRC"
+            exit 1
+          fi
+          mkdir -p release-assets
+          cp "$APK_SRC" "release-assets/${{ steps.meta.outputs.apk_name }}"
+          ls -lh "release-assets/${{ steps.meta.outputs.apk_name }}"
+
+      - name: Upload APK workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.apk_name }}
+          path: release-assets/${{ steps.meta.outputs.apk_name }}
+
+      - name: Publish APK to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: "LOL RUSH! ${{ steps.meta.outputs.tag }}"
+          body: |
+            ## LOL RUSH! ${{ steps.meta.outputs.tag }} — Official Android APK Build
+            **Gauresh Games** · *Play With Friends. Laugh. Fall. Repeat!*
+
+            ### What's Included
+            - Official LOL RUSH! launcher icon (legacy densities + Android 8+ adaptive layers)
+            - Permanent **Landscape Left** orientation lock (independent of Auto-Rotate)
+            - All 10 playable 3D party game modes with round qualification & 5-round tournament scoring
+            - Native Android Offline LAN Hotspot Multiplayer plugin (`LolRushLanPlugin.kt`)
+            - Bug-audited physics, audio, IndexedDB saves, and touch controls
+
+            ### Install Instructions
+            1. Download `${{ steps.meta.outputs.apk_name }}` on your Android device.
+            2. Allow **Install unknown apps** for your browser/file manager if prompted.
+            3. Install and enjoy!
+
+            *Note: Offline LAN Hotspot multiplayer should be tested on physical Android devices (check AP/Client Isolation settings if discovery is blocked).*
+          files: release-assets/${{ steps.meta.outputs.apk_name }}
+          draft: false
+          prerelease: false
