@@ -1,0 +1,6 @@
+{
+  "name": "LOL RUSH!",
+  "description": "Hilarious 3D cartoon multiplayer party game by Gauresh Games. Race, slap, survive, and laugh across 10 chaotic game modes with offline LAN play, emotes, tournaments, and wobbly ragdoll physics.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
